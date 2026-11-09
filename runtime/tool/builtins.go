@@ -100,6 +100,7 @@ func BashTool() CoreTool {
 			}
 
 			cmd := exec.CommandContext(ctx, "bash", "-c", cmdStr)
+			configureBashProcess(cmd)
 			if tc != nil && tc.WorkingDir != "" {
 				cmd.Dir = tc.WorkingDir
 			}
