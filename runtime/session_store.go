@@ -22,7 +22,7 @@ var sessionLocks = struct {
 // OpenSession serializes a read/execute/save cycle for one session in this process.
 // Identifiers are hashed so user-controlled session names never become paths.
 // An empty directory explicitly selects an ephemeral session.
-func OpenSession(ctx context.Context, dir, id, agentID, taskID string) (*Session, func(), error) {
+func OpenSession(ctx context.Context, dir, id, agentID, taskID string, legacyAgentPrefixes ...string) (*Session, func(), error) {
 	if dir == "" {
 		return NewSession(id, agentID, taskID), func() {}, nil
 	}
@@ -66,6 +66,13 @@ func OpenSession(ctx context.Context, dir, id, agentID, taskID string) (*Session
 	if err != nil {
 		release()
 		return nil, nil, err
+	}
+	if !store.initialized && len(legacyAgentPrefixes) > 0 && legacyAgentPrefixes[0] != "" {
+		session, err = store.migrateAgentIdentity(session, legacyAgentPrefixes[0])
+		if err != nil {
+			release()
+			return nil, nil, err
+		}
 	}
 	session.SetCheckpoint(store.checkpoint)
 	return session, release, nil

@@ -34,6 +34,8 @@ func ActiveHarness() HarnessKind {
 // under the Universal Agent Runtime.
 type UniversalAgentOptions struct {
 	AgentKey          string
+	SessionAgentKey   string
+	LegacyAgentPrefix string
 	SessionID         string
 	TaskID            int64
 	Model             string
@@ -98,7 +100,11 @@ func RunUniversalAgent(ctx context.Context, opts UniversalAgentOptions) (string,
 	if opts.Ephemeral || opts.SessionID == "" {
 		sessionDir = ""
 	}
-	session, release, err := runtime.OpenSession(ctx, sessionDir, opts.SessionID, opts.AgentKey, fmt.Sprintf("%d", opts.TaskID))
+	sessionAgentKey := opts.SessionAgentKey
+	if sessionAgentKey == "" {
+		sessionAgentKey = opts.AgentKey
+	}
+	session, release, err := runtime.OpenSession(ctx, sessionDir, opts.SessionID, sessionAgentKey, fmt.Sprintf("%d", opts.TaskID), opts.LegacyAgentPrefix)
 	if err != nil {
 		reason := runtime.ReasonModelError
 		if ctx.Err() != nil {
@@ -212,24 +218,26 @@ func (w *Worker) runWorkerWithUniversalRuntime(
 	clock := taskClockFrom(ctx)
 	maxDuration, clamped := clampMaxDuration(clock.DeadlineUnix, w.runTimeout)
 	options := UniversalAgentOptions{
-		AgentKey:        name,
-		SessionID:       sessionID,
-		TaskID:          taskID,
-		Model:           w.model,
-		Provider:        w.prov,
-		SystemPrompt:    sysBody,
-		Input:           input,
-		Tools:           tools,
-		MaxTurns:        w.maxTurns,
-		MaxTokens:       w.maxTokens(),
-		NonStreaming:    w.nonStreaming(),
-		MaxDuration:     maxDuration,
-		Settlement:      wrapupSettlementForTask("worker", []string{"Bash", "shell_open", "shell_send"}, clamped),
-		Compaction:      compactionConfig(w.compactionWindow()),
-		ToolOutputLimit: 4000,
-		WorkingDir:      ensureRunDir(w.workDir, taskID, intent.ID),
-		Hooks:           hooks,
-		Emit:            emitWrap,
+		AgentKey:          name,
+		SessionAgentKey:   "worker",
+		LegacyAgentPrefix: "work#",
+		SessionID:         sessionID,
+		TaskID:            taskID,
+		Model:             w.model,
+		Provider:          w.prov,
+		SystemPrompt:      sysBody,
+		Input:             input,
+		Tools:             tools,
+		MaxTurns:          w.maxTurns,
+		MaxTokens:         w.maxTokens(),
+		NonStreaming:      w.nonStreaming(),
+		MaxDuration:       maxDuration,
+		Settlement:        wrapupSettlementForTask("worker", []string{"Bash", "shell_open", "shell_send"}, clamped),
+		Compaction:        compactionConfig(w.compactionWindow()),
+		ToolOutputLimit:   4000,
+		WorkingDir:        ensureRunDir(w.workDir, taskID, intent.ID),
+		Hooks:             hooks,
+		Emit:              emitWrap,
 	}
 	if len(settings) > 0 {
 		options.SystemPrompts = settings[0].SystemPrompts
