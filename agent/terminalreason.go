@@ -16,6 +16,7 @@ type TerminalReason = runtime.TerminalReason
 const (
 	ReasonCompleted         = runtime.ReasonCompleted
 	ReasonMaxTurns          = runtime.ReasonMaxTurns
+	ReasonMaxTokens         = runtime.ReasonMaxTokens
 	ReasonTimeout           = runtime.ReasonTimeout
 	ReasonModelError        = runtime.ReasonModelError
 	ReasonBlockingLimit     = runtime.ReasonBlockingLimit
@@ -60,6 +61,7 @@ func (t *runTrace) done(id string) {
 var reasonHint = map[runtime.TerminalReason]string{
 	runtime.ReasonCompleted:         "模型正常结束了本轮，但没有留下文字总结；事实和资产以本轮工具调用记录为准",
 	runtime.ReasonMaxTurns:          "达到步数上限(MaxTurns)：已执行收尾并写回事实和资产，意图会标记为 exhausted，供规划者换方向继续，而不是作为失败处理",
+	runtime.ReasonMaxTokens:         "模型输出达到 Token 上限，回复或工具参数被截断；保留部分输出，未执行不完整的工具调用。请提高输出预算或缩小单轮任务后继续",
 	runtime.ReasonTimeout:           "达到单次运行的墙钟预算(MaxDuration)：到点会打断在跑的工具并就地进收尾，把已识别的事实和资产写回，意图会标记为 exhausted",
 	runtime.ReasonModelError:        "模型或 API 调用失败（网络、鉴权、限流、供应商 5xx 等），重试用尽后意图标记为 blocked——传输层故障导致这条意图基本没真正探成；查其执行过程（get_worker_trace）后再决定重派或换法",
 	runtime.ReasonBlockingLimit:     "上下文长度达到硬上限，请求在发出前被拦截；应收窄意图粒度或压缩工具返回",

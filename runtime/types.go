@@ -195,6 +195,7 @@ type TerminalReason string
 const (
 	ReasonCompleted         TerminalReason = "completed"
 	ReasonMaxTurns          TerminalReason = "max_turns"
+	ReasonMaxTokens         TerminalReason = "max_tokens"
 	ReasonTimeout           TerminalReason = "timeout"
 	ReasonModelError        TerminalReason = "model_error"
 	ReasonBlockingLimit     TerminalReason = "blocking_limit"

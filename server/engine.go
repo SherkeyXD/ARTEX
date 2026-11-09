@@ -1142,6 +1142,9 @@ func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *ag
 	case reason == runtime.ReasonMaxTurns:
 		state = "exhausted"
 		log.Printf("[worker %s] intent %d 撞步数上限(exhausted)，本次写回 %s", name, intent.ID, wrote)
+	case reason == runtime.ReasonMaxTokens:
+		state = "exhausted"
+		log.Printf("[worker %s] intent %d 模型输出被截断(exhausted)，本次写回 %s", name, intent.ID, wrote)
 	case reason == runtime.ReasonTimeout:
 		state = "exhausted"
 		log.Printf("[worker %s] intent %d 运行超时(exhausted)，收尾后写回 %s", name, intent.ID, wrote)

@@ -34,6 +34,8 @@ func (d *Driver) ExecuteTurn(ctx context.Context, session *runtime.Session, opts
 			result.StopReason = runtime.StopReasonComplete
 		case runtime.ReasonMaxTurns:
 			result.StopReason = runtime.StopReasonMaxSteps
+		case runtime.ReasonMaxTokens:
+			result.StopReason = runtime.StopReasonInterrupted
 		case runtime.ReasonAbortedStreaming, runtime.ReasonAbortedTools, runtime.ReasonTimeout:
 			result.StopReason = runtime.StopReasonCancelled
 		default:
@@ -208,6 +210,7 @@ func (d *Driver) ExecuteTurn(ctx context.Context, session *runtime.Session, opts
 		var calls []*runtime.ToolCallData
 		expansionErrors := make(map[string]error)
 		var streamErr error
+		var modelFinishReason string
 		for attempt := 0; attempt < 2; attempt++ {
 			for event, err := range opts.Provider.Stream(phaseCtx, req) {
 				if err != nil {
@@ -222,6 +225,8 @@ func (d *Driver) ExecuteTurn(ctx context.Context, session *runtime.Session, opts
 					emit(runtime.Event{Type: runtime.EventFirstToken, TTFTMs: result.TTFT.Milliseconds()})
 				}
 				switch event.Type {
+				case runtime.LLMEventFinish:
+					modelFinishReason = event.FinishReason
 				case runtime.LLMEventText:
 					text.WriteString(event.Text)
 					emit(runtime.Event{Type: runtime.EventTextChunk, Text: event.Text})
@@ -299,6 +304,17 @@ func (d *Driver) ExecuteTurn(ctx context.Context, session *runtime.Session, opts
 				continue
 			}
 			return res, err
+		}
+		if modelFinishReason == "max_tokens" || modelFinishReason == "length" {
+			// A truncated tool JSON is not safe to execute, even if a provider
+			// repaired it into syntactically valid input. Pair it with a failure
+			// result so cold resumes do not replay an orphaned tool call.
+			for _, call := range calls {
+				if err := recordTool(call, "模型输出达到 Token 上限，工具调用不完整，未执行", true, 0); err != nil {
+					return finish(runtime.ReasonModelError, err)
+				}
+			}
+			return finish(runtime.ReasonMaxTokens, nil)
 		}
 		if len(calls) == 0 {
 			result.FinalText = text.String()
