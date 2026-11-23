@@ -1217,6 +1217,27 @@ WHERE id=$2 AND exploration_id=$3 AND kind='intent' AND state='open'`, owner, id
 	return n == 1, nil
 }
 
+// TaskNodeCounts holds lightweight intent/goal aggregates for task stats.
+type TaskNodeCounts struct {
+	RunningIntents int
+	GoalsTotal     int
+	GoalsMet       int
+}
+
+// TaskNodeCounts returns running-intent and goal counts for this exploration in
+// one aggregate query without loading node rows or JSONB payloads.
+func (s *ExplorationStore) TaskNodeCounts() (TaskNodeCounts, error) {
+	var c TaskNodeCounts
+	err := s.db.QueryRow(`
+		SELECT
+			COUNT(*) FILTER (WHERE kind='intent' AND state='running'),
+			COUNT(*) FILTER (WHERE kind='goal'),
+			COUNT(*) FILTER (WHERE kind='goal' AND state='met')
+		FROM exploration_nodes
+		WHERE exploration_id=$1`, s.expID).Scan(&c.RunningIntents, &c.GoalsTotal, &c.GoalsMet)
+	return c, err
+}
+
 // Stats returns node counts grouped by kind (for dashboard).
 func (s *ExplorationStore) Stats() (map[string]int, error) {
 	rows, err := s.db.Query(`SELECT kind, count(*) FROM exploration_nodes WHERE exploration_id=$1 GROUP BY kind`, s.expID)
