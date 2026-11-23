@@ -72,6 +72,42 @@ func formatError(format string, args ...any) Result {
 	return Errorf(fmt.Sprintf(format, args...))
 }
 
+const maxBashOutputBytes = 4 << 20 // 4 MiB per stream
+
+// limitedOutputBuffer captures up to maxBytes without blocking the child
+// process once the cap is reached, preventing OOM on noisy commands.
+type limitedOutputBuffer struct {
+	buf       bytes.Buffer
+	maxBytes  int
+	truncated bool
+}
+
+func (b *limitedOutputBuffer) Write(p []byte) (int, error) {
+	if b.maxBytes > 0 && b.buf.Len() < b.maxBytes {
+		rem := b.maxBytes - b.buf.Len()
+		if len(p) > rem {
+			b.buf.Write(p[:rem])
+			b.truncated = true
+		} else {
+			b.buf.Write(p)
+		}
+	} else if b.maxBytes > 0 && len(p) > 0 {
+		b.truncated = true
+	}
+	return len(p), nil
+}
+
+func (b *limitedOutputBuffer) String() string {
+	s := b.buf.String()
+	if b.truncated {
+		if s != "" && !strings.HasSuffix(s, "\n") {
+			s += "\n"
+		}
+		s += fmt.Sprintf("...[output truncated after %d MiB]", maxBashOutputBytes>>20)
+	}
+	return s
+}
+
 // BashTool returns the command execution tool.
 func BashTool() CoreTool {
 	return Build(Spec{
@@ -110,9 +146,10 @@ func BashTool() CoreTool {
 			}
 			cmd.Env = env
 
-			var stdout, stderr bytes.Buffer
-			cmd.Stdout = &stdout
-			cmd.Stderr = &stderr
+			stdout := &limitedOutputBuffer{maxBytes: maxBashOutputBytes}
+			stderr := &limitedOutputBuffer{maxBytes: maxBashOutputBytes}
+			cmd.Stdout = stdout
+			cmd.Stderr = stderr
 
 			runErr := cmd.Run()
 			outStr := stdout.String()
