@@ -35,11 +35,18 @@ func (s *Server) webuiHandler() http.Handler {
 		// 2) route dir → <p>/index.html (trailingSlash export)
 		// 3) <p>.html
 		// 4) SPA 兜底 → index.html（交给客户端路由）
+		if strings.HasPrefix(p, "_next/static/") {
+			w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
+		}
 		for _, cand := range []string{p, p + "/index.html", p + ".html"} {
+			if strings.HasSuffix(cand, ".html") {
+				w.Header().Set("Cache-Control", "no-cache")
+			}
 			if serveFileIfExists(w, r, root, cand) {
 				return
 			}
 		}
+		w.Header().Set("Cache-Control", "no-cache")
 		http.ServeFileFS(w, r, root, "index.html")
 	})
 }
