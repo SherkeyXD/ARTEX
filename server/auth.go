@@ -5,10 +5,13 @@ import (
 	"fmt"
 	"log"
 	"math/big"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -27,7 +30,89 @@ const (
 	// ErrPasswordTooLong，提前挡掉好过让用户收到一句含义不明的「密码加密失败」。
 	minPasswordRunes = 8
 	maxPasswordBytes = 72
+
+	loginRateLimitMaxFailures = 10
+	loginRateLimitWindow      = 5 * time.Minute
 )
+
+type loginFailureWindow struct {
+	failures  int
+	windowEnd time.Time
+}
+
+// loginAttemptLimiter tracks failed login attempts per remote IP inside a
+// fixed window. Zero-value safe so test servers built without New() work.
+type loginAttemptLimiter struct {
+	mu      sync.Mutex
+	entries map[string]loginFailureWindow
+}
+
+func (l *loginAttemptLimiter) allow(ip string, now time.Time) (bool, time.Duration) {
+	if ip == "" {
+		return true, 0
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.entries == nil {
+		return true, 0
+	}
+	w, ok := l.entries[ip]
+	if !ok {
+		return true, 0
+	}
+	if !now.Before(w.windowEnd) {
+		delete(l.entries, ip)
+		return true, 0
+	}
+	if w.failures >= loginRateLimitMaxFailures {
+		return false, w.windowEnd.Sub(now)
+	}
+	return true, 0
+}
+
+func (l *loginAttemptLimiter) recordFailure(ip string, now time.Time) {
+	if ip == "" {
+		return
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.entries == nil {
+		l.entries = make(map[string]loginFailureWindow)
+	}
+	if len(l.entries) >= 256 {
+		for k, v := range l.entries {
+			if !now.Before(v.windowEnd) {
+				delete(l.entries, k)
+			}
+		}
+	}
+	w, ok := l.entries[ip]
+	if !ok || !now.Before(w.windowEnd) {
+		l.entries[ip] = loginFailureWindow{failures: 1, windowEnd: now.Add(loginRateLimitWindow)}
+		return
+	}
+	w.failures++
+	l.entries[ip] = w
+}
+
+func (l *loginAttemptLimiter) reset(ip string) {
+	if ip == "" {
+		return
+	}
+	l.mu.Lock()
+	if l.entries != nil {
+		delete(l.entries, ip)
+	}
+	l.mu.Unlock()
+}
+
+func clientRemoteIP(r *http.Request) string {
+	host, _, err := net.SplitHostPort(strings.TrimSpace(r.RemoteAddr))
+	if err == nil && host != "" {
+		return host
+	}
+	return strings.TrimSpace(r.RemoteAddr)
+}
 
 // errDataSourceUnavailable 是密码相关读操作失败时统一的回复。这些 handler 绝不能
 // 把"读不到"当成"没有设置"：authInit 曾因此在数据库报错时放行，让未认证请求覆盖
@@ -264,6 +349,17 @@ func (s *Server) authLogin(w http.ResponseWriter, r *http.Request) {
 	if pg == nil {
 		return
 	}
+	ip := clientRemoteIP(r)
+	now := time.Now()
+	if ok, retryAfter := s.loginLimiter.allow(ip, now); !ok {
+		secs := int(retryAfter.Seconds())
+		if secs < 1 {
+			secs = 1
+		}
+		w.Header().Set("Retry-After", strconv.Itoa(secs))
+		writeErr(w, http.StatusTooManyRequests, "尝试登录次数过多，请稍后再试")
+		return
+	}
 	var req struct {
 		Username string `json:"username"`
 		Password string `json:"password"`
@@ -273,6 +369,7 @@ func (s *Server) authLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if req.Username != "ARTEX" {
+		s.loginLimiter.recordFailure(ip, now)
 		writeErr(w, 401, "用户名或密码错误")
 		return
 	}
@@ -286,9 +383,11 @@ func (s *Server) authLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := bcrypt.CompareHashAndPassword([]byte(hash), []byte(req.Password)); err != nil {
+		s.loginLimiter.recordFailure(ip, now)
 		writeErr(w, 401, "用户名或密码错误")
 		return
 	}
+	s.loginLimiter.reset(ip)
 	tok, err := signJWT(s.jwtKey)
 	if err != nil {
 		writeErr(w, 500, "token 生成失败")
