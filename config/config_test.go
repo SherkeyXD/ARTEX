@@ -39,4 +39,28 @@ func TestPostgresDSNPrecedence(t *testing.T) {
 	if got, _, err := PostgresDSN(); err != nil || got != "postgres://full/dsn" {
 		t.Fatalf("file dsn verbatim, got %q err %v", got, err)
 	}
+
+	// component env vars override config file and URL-escape password
+	t.Setenv("ARTEX_PG_HOST", "postgres")
+	t.Setenv("ARTEX_PG_PORT", "5432")
+	t.Setenv("ARTEX_PG_USER", "artex")
+	t.Setenv("ARTEX_PG_PASSWORD", "p@ss#word/1")
+	t.Setenv("ARTEX_PG_DBNAME", "artex")
+	t.Setenv("ARTEX_PG_SSLMODE", "disable")
+	got, _, err = PostgresDSN()
+	wantEnv := "postgres://artex:p%40ss%23word%2F1@postgres:5432/artex?sslmode=disable"
+	if err != nil || got != wantEnv {
+		t.Fatalf("from env fields: got %q err %v want %q", got, err, wantEnv)
+	}
+}
+
+func TestKeyDirOverride(t *testing.T) {
+	t.Setenv("ARTEX_KEY_DIR", "/tmp/artex-keys")
+	if got := KeyDir(); got != "/tmp/artex-keys" {
+		t.Fatalf("KeyDir()=%q, want /tmp/artex-keys", got)
+	}
+	t.Setenv("ARTEX_KEY_DIR", "")
+	if got := KeyDir(); got == "" {
+		t.Fatal("KeyDir() fallback should not be empty")
+	}
 }
