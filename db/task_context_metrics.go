@@ -2,7 +2,6 @@ package db
 
 import (
 	"database/sql"
-	"encoding/json"
 	"fmt"
 	"sort"
 	"strconv"
@@ -108,11 +107,95 @@ type GlobalContextMetricsReport struct {
 	Fleet       []FleetAgent       `json:"fleet"`
 }
 
-type activityMetaPayload struct {
-	DurationMs int64 `json:"duration_ms"`
-	TotalMs    int64 `json:"total_ms"`
-	TTFTMs     int64 `json:"ttft_ms"`
-	CharCount  int64 `json:"char_count"`
+type taskActivityStats struct {
+	stepCount       int
+	toolCalls       int
+	thinkingMs      int64
+	toolMs          int64
+	charToolOutputs int64
+	charThinking    int64
+	charReplies     int64
+	charToolUse     int64
+	charDirectives  int64
+	top             []TopToolOutput
+}
+
+func (d *DB) taskActivityStats(expID int64) (*taskActivityStats, error) {
+	stats := &taskActivityStats{top: []TopToolOutput{}}
+	rows, err := d.Query(`
+SELECT COALESCE(kind,''), COUNT(*),
+       COALESCE(SUM(`+activityCharsExpr+`), 0),
+       COALESCE(SUM(`+activityDurationExpr+`), 0)
+FROM activity
+WHERE exploration_id = $1
+GROUP BY kind`, expID)
+	if err != nil {
+		return nil, fmt.Errorf("query task activity composition: %w", err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var kind string
+		var n int
+		var chars, dur int64
+		if err := rows.Scan(&kind, &n, &chars, &dur); err != nil {
+			return nil, err
+		}
+		stats.stepCount += n
+		switch kind {
+		case "tool_result":
+			stats.toolCalls += n
+			stats.toolMs += dur
+			stats.charToolOutputs += chars
+		case "tool_use":
+			stats.charToolUse += chars
+		case "thinking":
+			stats.thinkingMs += dur
+			stats.charThinking += chars
+		case "text":
+			stats.charReplies += chars
+		case "user":
+			stats.charDirectives += chars
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+
+	topRows, err := d.Query(`
+SELECT COALESCE(tool,''), COALESCE(summary,''), `+activityCharsExpr+`, `+activityDurationExpr+`, node_id
+FROM activity
+WHERE exploration_id = $1 AND kind = 'tool_result'
+ORDER BY COALESCE(detail_chars, char_length(COALESCE(detail,''))) DESC, id DESC
+LIMIT 10`, expID)
+	if err != nil {
+		return nil, fmt.Errorf("query task top tool outputs: %w", err)
+	}
+	defer topRows.Close()
+	for topRows.Next() {
+		var tool, summary string
+		var chars, dur int64
+		var nodeID sql.NullInt64
+		if err := topRows.Scan(&tool, &summary, &chars, &dur, &nodeID); err != nil {
+			return nil, err
+		}
+		var nidPtr *int64
+		if nodeID.Valid {
+			v := nodeID.Int64
+			nidPtr = &v
+		}
+		stats.top = append(stats.top, TopToolOutput{
+			Tool:            tool,
+			Summary:         summary,
+			CharCount:       chars,
+			EstimatedTokens: (chars + 3) / 4,
+			DurationMs:      dur,
+			NodeID:          nidPtr,
+		})
+	}
+	if err := topRows.Err(); err != nil {
+		return nil, err
+	}
+	return stats, nil
 }
 
 // TaskContextMetrics computes fine-grained context composition, step latencies,
@@ -132,6 +215,7 @@ func (d *DB) TaskContextMetrics(taskID int64, expID int64) (*TaskContextMetricsR
 
 	// 1. Query llm_usage ledger for this task
 	fleetMap := make(map[string]*FleetAgent)
+	primaryFleetByWorker := make(map[string]*FleetAgent)
 	var totalLLMLatency int64
 	var totalInputTokens, totalOutputTokens, totalCacheRead, totalCacheWrite int64
 	var totalCalls int
@@ -175,7 +259,7 @@ ORDER BY SUM(input_tokens) + SUM(output_tokens) DESC`, taskIDStr)
 				case "goals":
 					role = "目标引导 (Goals)"
 				}
-				fleetMap[fleetKey] = &FleetAgent{
+				agentEntry := &FleetAgent{
 					Worker:           w,
 					Role:             role,
 					Model:            m,
@@ -186,6 +270,10 @@ ORDER BY SUM(input_tokens) + SUM(output_tokens) DESC`, taskIDStr)
 					CacheWriteTokens: cWrite,
 					DurationMs:       lat,
 					Status:           "completed",
+				}
+				fleetMap[fleetKey] = agentEntry
+				if _, exists := primaryFleetByWorker[w]; !exists {
+					primaryFleetByWorker[w] = agentEntry
 				}
 			}
 		}
@@ -202,64 +290,103 @@ ORDER BY SUM(input_tokens) + SUM(output_tokens) DESC`, taskIDStr)
 		report.Summary.CacheHitRate = float64(totalCacheRead) / float64(totalInputTokens+totalCacheRead)
 	}
 
-	// 2. Query activity table for step latencies and context breakdown
+	// 2. Aggregate activity composition & top tool outputs in SQL
+	actStats, err := d.taskActivityStats(expID)
+	if err != nil {
+		return nil, err
+	}
+	report.Summary.StepCount = actStats.stepCount
+	report.Summary.ToolCalls = actStats.toolCalls
+	report.Summary.ThinkingDurationMs = actStats.thinkingMs
+	report.Summary.ToolDurationMs = actStats.toolMs
+	report.Summary.TotalDurationMs = totalLLMLatency + actStats.toolMs
+	if report.Summary.OutputTokens > 0 && (totalLLMLatency-actStats.thinkingMs) > 0 {
+		genSec := float64(totalLLMLatency-actStats.thinkingMs) / 1000.0
+		report.Summary.AvgTokensPerSec = float64(report.Summary.OutputTokens) / genSec
+	}
+	report.Composition.TopToolOutputs = actStats.top
+
+	// 3. Aggregate per-worker step/tool counts in SQL without double-counting across models
+	if len(primaryFleetByWorker) > 0 {
+		wfRows, wfErr := d.Query(`
+SELECT worker,
+       COUNT(*),
+       COUNT(*) FILTER (WHERE kind = 'tool_use'),
+       MIN(node_id) FILTER (WHERE node_id IS NOT NULL)
+FROM activity
+WHERE exploration_id = $1 AND COALESCE(worker,'') <> ''
+GROUP BY worker`, expID)
+		if wfErr == nil {
+			defer wfRows.Close()
+			for wfRows.Next() {
+				var w string
+				var steps, tCalls int
+				var firstNode sql.NullInt64
+				if wfRows.Scan(&w, &steps, &tCalls, &firstNode) == nil {
+					if f, ok := primaryFleetByWorker[w]; ok {
+						f.StepCount = steps
+						f.ToolCalls = tCalls
+						if firstNode.Valid {
+							v := firstNode.Int64
+							f.IntentID = &v
+						}
+					}
+				}
+			}
+		}
+	}
+
+	// 4. Query only waterfall/turn activity rows (bounded to recent 2000 steps)
+	const maxWaterfallActivityRows = 2000
+	var firstActivityTime time.Time
+	_ = d.QueryRow(`SELECT created_at FROM activity WHERE exploration_id = $1 ORDER BY id ASC LIMIT 1`, expID).Scan(&firstActivityTime)
+
 	actRows, err := d.Query(`
 SELECT id, node_id, COALESCE(worker,''), COALESCE(kind,''), COALESCE(tool,''), COALESCE(summary,''),
-       metadata, created_at, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens,
+       `+activityDurationExpr+` AS dur_ms,
+       CASE WHEN COALESCE(metadata->>'ttft_ms','') ~ '^[0-9]+$' THEN (metadata->>'ttft_ms')::bigint ELSE 0 END AS ttft_ms,
+       created_at, input_tokens, output_tokens, cache_read_tokens,
        COALESCE(detail_chars, char_length(COALESCE(detail,''))) AS detail_len
-FROM activity
-WHERE exploration_id = $1
-ORDER BY id ASC`, expID)
+FROM (
+	SELECT id, node_id, worker, kind, tool, summary, metadata, created_at,
+	       input_tokens, output_tokens, cache_read_tokens, detail_chars, detail
+	FROM activity
+	WHERE exploration_id = $1 AND kind IN ('tool_result','thinking','text','result')
+	ORDER BY id DESC
+	LIMIT $2
+) recent
+ORDER BY id ASC`, expID, maxWaterfallActivityRows)
 	if err != nil && err != sql.ErrNoRows {
 		return nil, fmt.Errorf("query activities: %w", err)
 	}
 	defer actRows.Close()
 
-	var firstActivityTime time.Time
 	var prevActivityTime time.Time
-	var totalToolDuration int64
-	var totalThinkingDuration int64
-	var toolCallsCount int
-
-	var charToolOutputs int64
-	var charThinking int64
-	var charReplies int64
-	var charToolUse int64
-	var charDirectives int64
-
-	var topOutputs []TopToolOutput
 	var turnIndex int
 	var currentTurnThinkingMs int64
 	var currentTurnToolMs int64
 	var currentTurnTTFTMs int64
 
-	stepCount := 0
 	for actRows.Next() {
 		var id int64
 		var nodeID sql.NullInt64
 		var worker, kind, tool, summary string
-		var metaRaw json.RawMessage
+		var durMs, ttftMs int64
 		var createdAt time.Time
-		var inTok, outTok, cRead, cWrite sql.NullInt64
+		var inTok, outTok, cRead sql.NullInt64
 		var detailLen int64
 
-		if err := actRows.Scan(&id, &nodeID, &worker, &kind, &tool, &summary, &metaRaw, &createdAt,
-			&inTok, &outTok, &cRead, &cWrite, &detailLen); err != nil {
+		if err := actRows.Scan(&id, &nodeID, &worker, &kind, &tool, &summary, &durMs, &ttftMs, &createdAt,
+			&inTok, &outTok, &cRead, &detailLen); err != nil {
 			continue
 		}
-		stepCount++
 
 		if firstActivityTime.IsZero() {
 			firstActivityTime = createdAt
 		}
 
-		var meta activityMetaPayload
-		if len(metaRaw) > 0 {
-			_ = json.Unmarshal(metaRaw, &meta)
-		}
-
 		// Calculate step duration
-		duration := meta.DurationMs
+		duration := durMs
 		if duration <= 0 && !prevActivityTime.IsZero() {
 			delta := createdAt.Sub(prevActivityTime).Milliseconds()
 			if delta > 0 && delta < 300_000 { // clamp to reasonable step window (< 5m)
@@ -274,38 +401,9 @@ ORDER BY id ASC`, expID)
 			nidPtr = &v
 		}
 
-		// Update agent fleet stats
-		if worker != "" {
-			for _, f := range fleetMap {
-				if f.Worker == worker {
-					f.StepCount++
-					if kind == "tool_use" {
-						f.ToolCalls++
-					}
-					if nidPtr != nil && f.IntentID == nil {
-						f.IntentID = nidPtr
-					}
-				}
-			}
-		}
-
 		switch kind {
 		case "tool_result":
-			toolCallsCount++
-			totalToolDuration += duration
 			currentTurnToolMs += duration
-			charToolOutputs += detailLen
-
-			// Collect top tool output
-			topOutputs = append(topOutputs, TopToolOutput{
-				Tool:            tool,
-				Summary:         summary,
-				CharCount:       detailLen,
-				EstimatedTokens: (detailLen + 3) / 4,
-				DurationMs:      duration,
-				NodeID:          nidPtr,
-			})
-
 			report.Waterfall = append(report.Waterfall, WaterfallStep{
 				ID:         id,
 				NodeID:     nidPtr,
@@ -320,10 +418,7 @@ ORDER BY id ASC`, expID)
 			})
 
 		case "thinking":
-			totalThinkingDuration += duration
 			currentTurnThinkingMs += duration
-			charThinking += detailLen
-
 			report.Waterfall = append(report.Waterfall, WaterfallStep{
 				ID:         id,
 				NodeID:     nidPtr,
@@ -337,7 +432,6 @@ ORDER BY id ASC`, expID)
 			})
 
 		case "text":
-			charReplies += detailLen
 			report.Waterfall = append(report.Waterfall, WaterfallStep{
 				ID:         id,
 				NodeID:     nidPtr,
@@ -350,18 +444,12 @@ ORDER BY id ASC`, expID)
 				OffsetMs:   createdAt.Sub(firstActivityTime).Milliseconds(),
 			})
 
-		case "tool_use":
-			charToolUse += detailLen
-
-		case "user":
-			charDirectives += detailLen
-
 		case "result":
 			turnIndex++
-			if meta.TTFTMs > 0 {
-				currentTurnTTFTMs = meta.TTFTMs
+			if ttftMs > 0 {
+				currentTurnTTFTMs = ttftMs
 			}
-			turnDur := meta.TotalMs
+			turnDur := durMs
 			if turnDur <= 0 {
 				turnDur = currentTurnThinkingMs + currentTurnToolMs
 			}
@@ -398,27 +486,8 @@ ORDER BY id ASC`, expID)
 		}
 	}
 
-	report.Summary.StepCount = stepCount
-	report.Summary.ToolCalls = toolCallsCount
-	report.Summary.ThinkingDurationMs = totalThinkingDuration
-	report.Summary.ToolDurationMs = totalToolDuration
-	report.Summary.TotalDurationMs = totalLLMLatency + totalToolDuration
-	if report.Summary.OutputTokens > 0 && (totalLLMLatency-totalThinkingDuration) > 0 {
-		genSec := float64(totalLLMLatency-totalThinkingDuration) / 1000.0
-		report.Summary.AvgTokensPerSec = float64(report.Summary.OutputTokens) / genSec
-	}
-
-	// Sort Top Tool Outputs descending by character size, keep top 10
-	sort.Slice(topOutputs, func(i, j int) bool {
-		return topOutputs[i].CharCount > topOutputs[j].CharCount
-	})
-	if len(topOutputs) > 10 {
-		topOutputs = topOutputs[:10]
-	}
-	report.Composition.TopToolOutputs = topOutputs
-
 	// Compute context composition breakdown
-	activityChars := charToolOutputs + charThinking + charReplies + charToolUse + charDirectives
+	activityChars := actStats.charToolOutputs + actStats.charThinking + actStats.charReplies + actStats.charToolUse + actStats.charDirectives
 	var estSystemPromptChars int64
 	if activityChars > 0 {
 		estSystemPromptChars = 8000
@@ -440,13 +509,13 @@ ORDER BY id ASC`, expID)
 		})
 	}
 
-	addCat("工具返回 (Tool Outputs)", "tool_output", charToolOutputs, "#f59e0b")
-	addCat("历史对话 (History)", "history", charReplies, "#3b82f6")
-	addCat("思考过程 (Thinking)", "thinking", charThinking, "#8b5cf6")
-	addCat("工具指令 (Tool Calls)", "tool_use", charToolUse, "#06b6d4")
+	addCat("工具返回 (Tool Outputs)", "tool_output", actStats.charToolOutputs, "#f59e0b")
+	addCat("历史对话 (History)", "history", actStats.charReplies, "#3b82f6")
+	addCat("思考过程 (Thinking)", "thinking", actStats.charThinking, "#8b5cf6")
+	addCat("工具指令 (Tool Calls)", "tool_use", actStats.charToolUse, "#06b6d4")
 	addCat("系统提示 (System Prompt)", "system", estSystemPromptChars, "#64748b")
-	if charDirectives > 0 {
-		addCat("任务指令 (Directives)", "user", charDirectives, "#10b981")
+	if actStats.charDirectives > 0 {
+		addCat("任务指令 (Directives)", "user", actStats.charDirectives, "#10b981")
 	}
 
 	// Sort categories descending by tokens

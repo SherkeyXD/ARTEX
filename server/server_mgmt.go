@@ -78,7 +78,39 @@ func pathInt(r *http.Request, name string) (int64, bool) {
 	return n, err == nil
 }
 
-func decode(r *http.Request, v any) error { return json.NewDecoder(r.Body).Decode(v) }
+const maxDefaultJSONBodyBytes = 4 << 20 // 4 MiB
+
+type cappedBodyReader struct {
+	r         io.Reader
+	remaining int64
+}
+
+func (c *cappedBodyReader) Read(p []byte) (int, error) {
+	if c.remaining <= 0 {
+		var probe [1]byte
+		n, err := c.r.Read(probe[:])
+		if n > 0 {
+			return 0, fmt.Errorf("request body exceeds %d bytes", maxDefaultJSONBodyBytes)
+		}
+		if err != nil {
+			return 0, err
+		}
+		return 0, io.EOF
+	}
+	if int64(len(p)) > c.remaining {
+		p = p[:c.remaining]
+	}
+	n, err := c.r.Read(p)
+	c.remaining -= int64(n)
+	return n, err
+}
+
+func decode(r *http.Request, v any) error {
+	if r.Body == nil {
+		return io.EOF
+	}
+	return json.NewDecoder(&cappedBodyReader{r: r.Body, remaining: maxDefaultJSONBodyBytes}).Decode(v)
+}
 
 // ---------- tasks (delete) ----------
 
@@ -368,7 +400,7 @@ func (s *Server) pgSaveAgentConfig(w http.ResponseWriter, r *http.Request) {
 		TriggerMergeMode   *string `json:"trigger_merge_mode"`
 		TriggerMaxParallel *int    `json:"trigger_max_parallel"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := decode(r, &req); err != nil {
 		writeErr(w, 400, err.Error())
 		return
 	}
